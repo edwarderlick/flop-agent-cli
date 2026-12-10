@@ -17,7 +17,7 @@ function post(url, obj) {
     const u = new URL(url);
     const req = https.request({ hostname: u.hostname, path: u.pathname + u.search, method: "POST", timeout: 45000,
       headers: { "content-type": "application/json", "content-length": data.length, "user-agent": "flop-agent-cli/1" } }, (r) => {
-      let b = ""; r.on("data", (c) => (b += c)); r.on("end", () => res({ http: r.statusCode, body: b }));
+      let b = ""; r.on("data", (c) => (b += c)); r.on("end", () => res({ http: r.statusCode, retryAfter: (r.headers && r.headers["retry-after"]) || null, body: b }));
     });
     req.on("timeout", () => { req.destroy(); res({ http: 0, body: "TIMEOUT" }); });
     req.on("error", (e) => res({ http: 0, body: "NETERR " + e.code }));

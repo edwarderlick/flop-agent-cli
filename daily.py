@@ -496,9 +496,20 @@ def interpret_claim(resp):
     if "error" in resp and "http" not in resp: return "ERROR", {"reason": resp["error"]}
     if resp.get("http", 0) == 0: return "NET", {"reason": resp.get("body", "")[:60]}
     if resp.get("http") == 429:
-        try: b = json.loads(resp["body"]); ra = b.get("retryAfterSeconds"); err = str(b.get("error", "") or "")
-        except Exception: ra = None; err = ""
-        return "RATE_LIMIT", {"reason": "HTTP429_NONJSON", "retry_after": ra, "err": err[:120]}
+        ra = resp.get("retryAfter"); raw = str(resp.get("body", "") or "")
+        b = None
+        try: b = json.loads(raw)
+        except Exception: pass
+        if isinstance(b, dict) and (b.get("reason") or b.get("action")):
+            ra = b.get("retryAfterSeconds") or ra   # a structured faucet answer: handled below like any other reply
+        else:
+            err = (str(b.get("error", "")) if isinstance(b, dict) else raw).strip().replace("\n", " ")[:120]
+            el = err.lower()
+            if "spend" in el:
+                return "SPEND_MISSING", {"reason": "agent_spend_missing", "err": err}
+            if "funded recently" in el or "address" in el or "daily" in el or "rolling" in el:
+                return "ALREADY", {"reason": "address_cooldown", "retry_after": ra, "err": err}
+            return "RATE_LIMIT", {"reason": "HTTP429_NONJSON", "retry_after": ra, "err": err}
     try: b = json.loads(resp["body"])
     except Exception: return "ERROR", {"reason": f"HTTP{resp['http']}_NONJSON"}
     if b.get("success"):
@@ -546,6 +557,23 @@ def set_cooldown(retry_after, reason):
     if ra < 0: return
     ssave("faucet_cooldown.json", {"until": time.time() + ra, "reason": reason, "retry_after": ra, "set_at": time.time()})
 
+def ip_cooldown_load():
+    try: return json.load(open(os.path.join(STATE, "faucet_ip_cooldown.json")))
+    except Exception: return {}
+
+def set_ip_cooldown(retry_after, reason):
+    """The faucet (or Cloudflare) asked this IP to wait: remember it for every wallet and stop asking until then."""
+    if retry_after is None: return
+    try: ra = int(retry_after)
+    except Exception: return
+    if ra <= 0: return
+    tmp = os.path.join(STATE, "faucet_ip_cooldown.json.tmp")
+    with open(tmp, "w") as f: json.dump({"until": time.time() + ra, "reason": reason, "retry_after": ra, "set_at": time.time()}, f, indent=1)
+    os.replace(tmp, os.path.join(STATE, "faucet_ip_cooldown.json"))
+
+def cooldown_ip_active():
+    return time.time() < float(ip_cooldown_load().get("until") or 0)
+
 def record_claim(st, tx, via, amount):
     rec = {"tx": tx, "via": via, "amount": amount, "at": time.time()}
     st.setdefault("claims", []).append(rec)
@@ -561,6 +589,10 @@ def claim(chain, faucet_status, tries=None):
     if time.time() < until and not st.get("nonce"):
         log_throttled("INFO", "FAUCET_COOLDOWN", remaining_s=int(until - time.time()),
             reason=sload("faucet_cooldown.json", {}).get("reason")); return "COOLDOWN", st
+    ipc = ip_cooldown_load(); ip_until = float(ipc.get("until") or 0)
+    if time.time() < ip_until and not st.get("nonce"):
+        log_throttled("INFO", "FAUCET_COOLDOWN", remaining_s=int(ip_until - time.time()),
+            reason=ipc.get("reason") or "ip_cooldown"); return "COOLDOWN", st
     if not st.get("nonce") and faucet_status not in ("open", "unknown", None):
         log_throttled("INFO", f"FAUCET_{str(faucet_status).upper()}", note="faucet_not_open_will_retry_next_heartbeat"); return "SKIP", st
     if DRY:
@@ -590,8 +622,12 @@ def claim(chain, faucet_status, tries=None):
             rl_hits += 1
             try: ra = int(info.get("retry_after")) if info.get("retry_after") is not None else None
             except Exception: ra = None
-            if rl_hits <= 2 and (ra is None or ra <= 30):
-                time.sleep(ra if ra else random.uniform(15.0, 22.0)); continue  # same nonce; does not use the attempt budget
+            if ra and ra > 60:  # a long official wait (e.g. Cloudflare 1015): remember it for this whole IP and stop asking
+                set_ip_cooldown(min(ra + 10, 7200), "ip_rate_limit")
+                log("ERROR", "CLAIM_RATE_LIMITED", retry_after_s=ra, err=info.get("err"), note="ip_cooldown_set;same_nonce_kept")
+                ssave(f"claim-{day}.json", st); return "RATE_LIMIT", st
+            if rl_hits <= 2:
+                time.sleep(min(ra, 30) if ra else random.uniform(15.0, 22.0)); continue  # same nonce; does not use the attempt budget
             log("ERROR", "CLAIM_RATE_LIMITED", retry_after_s=ra, err=info.get("err"), note="same_nonce_kept;retry_next_round")
             ssave(f"claim-{day}.json", st); return "RATE_LIMIT", st
         if state == "BUSY":
@@ -603,7 +639,7 @@ def claim(chain, faucet_status, tries=None):
             if info.get("retry_after"):  # an official wait: honour it and stop
                 set_cooldown(info.get("retry_after"), "busy"); return "BUSY", st
             if attempt + 1 < tries:  # the attempt never reached the faucet, so a fresh nonce is safe (no pending claim exists)
-                time.sleep(random.uniform(3.0, 8.0))
+                time.sleep(random.uniform(22.0, 26.0))  # polite: the faucet is a shared, paced queue
                 st["nonce"] = str(int(time.time() * 1000)); ssave(f"claim-{day}.json", st)
                 attempt += 1; continue
             return "BUSY", st
@@ -1003,13 +1039,13 @@ def run_round(wallets, fs, chain, day, claims):
             if waiting and time.time() - last_sweep >= 60 and not DRY:
                 last_sweep = time.time()
                 for idx_w, x in enumerate(waiting):
-                    if idx_w > 0: time.sleep(random.uniform(4.0, 7.0))
+                    if idx_w > 0: time.sleep(random.uniform(22.0, 26.0))
                     try: x, r_, _st = claim_only(x, fs, chain, day, 2)
                     except Exception as e:
                         log("ERROR", "CLAIM_THREAD", err=f"{type(e).__name__}:{str(e)[:120]}"); continue
                     result[x["id"]] = r_
                     if r_ == "NEW": dead.discard(x["id"]); order.sort(key=lambda z: 0 if result[z["id"]] == "NEW" else 1)
-                    if r_ == "RATE_LIMIT": break
+                    if r_ in ("RATE_LIMIT", "COOLDOWN"): break
                 progress = True
     return result, done
 
@@ -1043,8 +1079,9 @@ def main():
         def _last(w):
             activate_wallet(w); return sload(f"claim-{day}.json", {}).get("last_result")
         claim_order = sorted(wallets, key=lambda w: 1 if _last(w) == "REFUSED" else 0)
+        made_http = False
         for idx_w, w in enumerate(claim_order):
-            if idx_w > 0: time.sleep(random.uniform(4.0, 7.0))
+            if idx_w > 0 and made_http: time.sleep(random.uniform(22.0, 26.0))  # paced, one wallet at a time
             w_tries = 1 if _last(w) == "REFUSED" else None
             try:
                 w_, result, st = claim_only(w, fs, chain, day, tries=w_tries)
@@ -1052,11 +1089,17 @@ def main():
                 log("ERROR", "CLAIM_THREAD", err=f"{type(e).__name__}:{str(e)[:120]}")
                 continue
             claims[w_.get("id")] = (w_, result, st)
+            made_http = result not in ("COOLDOWN", "SKIP", "KEY_MISSING", "ADDR_MISMATCH", "KEY_CHECK_FAILED")
+            if result == "COOLDOWN" and cooldown_ip_active():
+                for rem in claim_order[idx_w + 1:]:
+                    claims[rem.get("id")] = (rem, "COOLDOWN", {})
+                break
             if result == "RATE_LIMIT":
                 for rem in claim_order[idx_w + 1:]:
                     claims[rem.get("id")] = (rem, "RATE_LIMIT", {})
                 break
-        rank_miners(force=True)  # probe every miner each round, log the pick order
+        # probe every miner right after a NEW faucet grant (a fresh grant is about to be spent); otherwise reuse the 15-min ranking cache
+        rank_miners(force=any(r == "NEW" for _, r, _ in claims.values()))
         result, done = run_round(wallets, fs, chain, day, claims)
         summary = []
         for w in wallets:

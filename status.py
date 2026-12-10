@@ -32,7 +32,7 @@ FEE_MARGIN = 0.03
 # kind: ok (good news) | block (something is stopping us) | info | warn
 CODES = {
  "FAUCET_BUSY": ("block", "faucet claim queue is full, the attempt never reached the faucet, will retry with a fresh nonce"),
- "FAUCET_COOLDOWN": ("block", "faucet is in an official cooldown for this wallet ({reason}); next try after {remaining_s}s"),
+ "FAUCET_COOLDOWN": ("block", "faucet asked this wallet or this internet connection (IP) to wait ({reason}); next try after {remaining_s}s"),
  "FAUCET_DAILY_CAP_REACHED": ("block", "wallet already hit the faucet's rolling 24-hour cap; waiting for the window to roll"),
  "FAUCET_UNREACHABLE": ("block", "faucet website did not answer; claims skipped this round, sessions still run"),
  "FAUCET_CHAIN_MISMATCH": ("block", "faucet reports a different chain than testnet, so claims are refused for safety"),

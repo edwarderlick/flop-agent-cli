@@ -3,6 +3,7 @@
 #   ./setup_wallet.sh                    create wallet "w1"
 #   ./setup_wallet.sh w2                 create another wallet (asks you to confirm - see the multi-wallet warning)
 #   ./setup_wallet.sh w1 --import FILE   use an existing Polkadot JSON keystore (ed25519) you already own
+#   ./setup_wallet.sh w1 --import-phrase type your existing recovery phrase into a HIDDEN prompt (encrypted keystore is written)
 # Secrets stay in ./secrets/<id>/ (git-ignored, chmod 600). Nothing secret is ever printed.
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/env.sh"
@@ -50,6 +51,17 @@ if [ "$MODE" = "--import" ]; then
   cp "$SRC" "$DIR/keystore.json" && chmod 600 "$DIR/keystore.json"
   ADDR=$(FLOP_KEYSTORE="$DIR/keystore.json" FLOP_PASSWORD_FILE="$DIR/password.txt" node "$FLOP_HOME/flop_helper.cjs" addr | tail -n1)
   [[ "$ADDR" == 5* ]] || { echo "Could not unlock that keystore with this password (helper said: $ADDR). Removing the copy."; rm -f "$DIR/keystore.json"; exit 1; }
+elif [ "$MODE" = "--import-phrase" ]; then
+  echo "Type or paste your recovery phrase (12/24 words) or 0x seed. It is HIDDEN, never shown, never saved,"
+  echo "and only used to write an encrypted keystore. Do NOT paste it into any AI chat."
+  read -r -s -p "Recovery phrase: " SECRET_IN; echo
+  [ -n "$SECRET_IN" ] || { echo "Nothing entered."; rm -f "$DIR/password.txt"; exit 1; }
+  OUT=$(printf '%s' "$SECRET_IN" | node "$FLOP_HOME/import_wallet.cjs" "$ID" | tail -n1); unset SECRET_IN
+  ADDR=$(python3 -c "import json,sys; print(json.loads(sys.argv[1]).get('address',''))" "$OUT" 2>/dev/null || true)
+  [[ "$ADDR" == 5* ]] || { echo "Import failed: $OUT"; exit 1; }
+  echo "Imported address: $ADDR"
+  read -r -p "Is this YOUR wallet address? (yes/no): " ok2
+  [ "$ok2" = "yes" ] || { echo "Wrong address - removing the keystore I just wrote. Check the phrase and try again."; rm -f "$DIR/keystore.json" "$DIR/password.txt"; exit 1; }
 else
   OUT=$(node "$FLOP_HOME/create_wallet.cjs" "$ID" | tail -n1)
   ADDR=$(python3 -c "import json,sys; print(json.loads(sys.argv[1]).get('address',''))" "$OUT" 2>/dev/null || true)
@@ -69,7 +81,7 @@ PY
 echo
 echo "Wallet $ID ready: $ADDR   (public address - safe to share)"
 echo "Look it up on https://testnet.flopscan.io (paste the address in the search box)."
-if [ "$MODE" != "--import" ]; then
+if [ "$MODE" = "" ]; then
   echo "BACK UP secrets/$ID/seed.txt (12-word recovery phrase) somewhere offline. Anyone with it controls this wallet."
 fi
 echo "Next: ./once.sh --dry-run   then   ./start.sh"
